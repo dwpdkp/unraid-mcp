@@ -357,7 +357,9 @@ def register_unraid_action_tools(mcp: FastMCP) -> None:
         sign_in*, sign_out*, setup_remote_access*, enable_dynamic_remote_access*.
         (* destructive — requires confirm=True)
         """
-        return await _handle_connect(subaction, ctx=ctx, confirm=confirm, connect_input=connect_input)
+        return await _handle_connect(
+            subaction, ctx=ctx, confirm=confirm, connect_input=connect_input
+        )
 
     @mcp.tool(timeout=120)
     async def unraid_onboarding(
