@@ -1,0 +1,13 @@
+[package]
+
+rust-version.workspace = true
+name = "xtask"
+version = "0.6.3"
+edition.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1"
+
+[lints]
+workspace = true

@@ -1,10 +1,28 @@
 name: CI
 
+# REQUIRED-CHECK CONTRACT — do not add a pull_request path filter.
+# Branch protection requires this workflow's named checks on every PR, regardless
+# of which component changed. Push runs remain path-scoped to avoid duplicate work.
+# unraid-py/tests/ also owns REPO-WIDE policy suites, not just Python tests:
+#   * test_supply_chain_policy.py globs ALL .github/workflows/*.yml and enforces
+#     SHA-pinned actions and release pinning.
+#   * test_schema_drift_workflow.py asserts on the drift workflows.
+#   * the version-sync job reads agents/unraid-py/{.claude,.codex}-plugin/plugin.json.
+# Those gates only run when this workflow runs. Every pull request therefore runs
+# this workflow; the push filter must continue to include shared workflow and
+# Python-agent metadata so direct branch pushes receive the same policy coverage.
 on:
   push:
     branches: ["main", "feat/**", "fix/**"]
+    paths:
+      - "unraid-py/**"
+      - "agents/unraid-py/**"
+      - ".github/workflows/**"
   pull_request:
     branches: ["main"]
+  schedule:
+    # Weekly blocking live smoke on a tailnet-connected self-hosted runner.
+    - cron: "23 7 * * 1"
   workflow_dispatch:  # manual trigger for the live Unraid smoke test (mcp-integration)
 
 # Least-privilege default for GITHUB_TOKEN; jobs elevate only if they need to.
@@ -16,40 +34,50 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# The Python package now lives in unraid-py/; every run: step executes there.
+# Secret scanning is NOT a job here and no longer has a workflow at all: the
+# gitleaks secret-scan.yml was deleted in #266 because GitHub-native secret
+# scanning + push protection are enabled on this public repo and already cover
+# every ref unfiltered. Repo settings are the gate; see .gitleaks.toml for the
+# manual/local `gitleaks git .` config that survives for ad-hoc history scans.
+defaults:
+  run:
+    working-directory: unraid-py
+
 jobs:
   lint:
     name: Lint & Format
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
-      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39  # v8.2.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           version: "0.9.25"
           enable-cache: true
-          cache-dependency-glob: "uv.lock"
+          cache-dependency-glob: "unraid-py/uv.lock"
       - name: Install dependencies
         run: uv sync --locked --group dev
       - name: Ruff check
-        run: uv run ruff check unraid_mcp/ tests/
+        run: uv run ruff check src/ tests/
       - name: Ruff format
-        run: uv run ruff format --check unraid_mcp/ tests/
+        run: uv run ruff format --check src/ tests/
 
   typecheck:
     name: Type Check
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
-      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39  # v8.2.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           version: "0.9.25"
           enable-cache: true
-          cache-dependency-glob: "uv.lock"
+          cache-dependency-glob: "unraid-py/uv.lock"
       - name: Install dependencies
         run: uv sync --locked --group dev
       - name: ty check
-        run: uv run ty check unraid_mcp/
+        run: uv run ty check src/
 
   test:
     name: Test (py${{ matrix.python-version }})
@@ -60,13 +88,13 @@ jobs:
       matrix:
         python-version: ["3.12", "3.13"]
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
-      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39  # v8.2.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           version: "0.9.25"
           python-version: ${{ matrix.python-version }}
           enable-cache: true
-          cache-dependency-glob: "uv.lock"
+          cache-dependency-glob: "unraid-py/uv.lock"
       - name: Install dependencies
         run: uv sync --locked --group dev
       - name: Run tests with coverage (excluding integration/slow)
@@ -75,19 +103,24 @@ jobs:
   e2e:
     name: Integration & Mock Roundtrip
     runs-on: ubuntu-latest
+    # The weekly cron exists only to run the live mcp-integration smoke against
+    # the real Unraid box (and its lint/typecheck/test prerequisites). This job
+    # tests the repo at rest, which nothing changed since the last push — skip it
+    # on schedule. Nothing `needs:` it, so skipping it blocks no other job.
+    if: github.event_name != 'schedule'
     timeout-minutes: 15
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
-      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e  # v6.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "20"
-      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39  # v8.2.0
+          node-version: "22"
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           version: "0.9.25"
           enable-cache: true
-          cache-dependency-glob: "uv.lock"
+          cache-dependency-glob: "unraid-py/uv.lock"
       - name: Install mock server dependencies
         run: npm --prefix tests/mock ci
       - name: Install Python dependencies
@@ -98,63 +131,124 @@ jobs:
   version-sync:
     name: Version Sync Check
     runs-on: ubuntu-latest
+    # The weekly cron exists only to run the live mcp-integration smoke against
+    # the real Unraid box (and its lint/typecheck/test prerequisites). This job
+    # tests the repo at rest, which nothing changed since the last push — skip it
+    # on schedule. Nothing `needs:` it, so skipping it blocks no other job.
+    if: github.event_name != 'schedule'
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Check all version files are in sync
         run: bash scripts/check-version-sync.sh
 
   mcp-integration:
     name: MCP Integration Tests
-    runs-on: ubuntu-latest
+    runs-on: ci-pool-system
     timeout-minutes: 15
     # Live smoke test against the REAL Unraid box (via repo secrets). The homelab
     # Unraid API lives on a private/Tailscale network that GitHub's cloud runners
-    # cannot reach, so this can never pass on a hosted runner — it is therefore a
-    # MANUAL job (workflow_dispatch), not an automatic PR/push check. Run it from a
-    # tailnet-connected context (e.g. a self-hosted runner) when you want live
-    # coverage. The no-secrets `e2e` job is the real automatic integration gate.
-    continue-on-error: true
+    # cannot reach, so this can never pass on a hosted runner — it is therefore
+    # restricted to the tailnet-connected self-hosted runner and never runs on
+    # push/PR. Runs weekly and on demand. This gate is
+    # deliberately blocking: protocol, discovery, representative non-destructive
+    # reads, subscriptions, Docker, and stdio must all work against the real API.
     needs: [lint, typecheck, test]
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     env:
       UNRAID_API_URL: ${{ secrets.UNRAID_API_URL }}
       UNRAID_API_KEY: ${{ secrets.UNRAID_API_KEY }}
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
-      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39  # v8.2.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           version: "0.9.25"
           enable-cache: true
-          cache-dependency-glob: "uv.lock"
-      - name: Run integration tests
-        if: env.UNRAID_API_URL != '' && env.UNRAID_API_KEY != ''
-        run: bash tests/test_live.sh
+          cache-dependency-glob: "unraid-py/uv.lock"
+      - name: Require live non-destructive credentials
+        run: |
+          test -n "$UNRAID_API_URL"
+          test -n "$UNRAID_API_KEY"
+      - name: Trust Let's Encrypt Gen Y roots for the live API
+        # Unraid's myunraid.net certs now chain to ISRG Root YR/YE, and the bundle
+        # nginx serves stops at the YR1/YE1 intermediate (no X1/X2 cross-sign).
+        # certifi does not ship the Gen Y roots yet, so verification failed with
+        # CERTIFICATE_VERIFY_FAILED. Keep verification on: extend certifi's bundle
+        # with the pinned roots and pass it through the CA-bundle-path contract.
+        run: |
+          bundle="${RUNNER_TEMP}/unraid-live-ca.pem"
+          cat "$(uv run --frozen python -c 'import certifi; print(certifi.where())')" \
+            "${GITHUB_WORKSPACE}/.github/ci/isrg-gen-y-roots.pem" > "$bundle"
+          echo "UNRAID_VERIFY_SSL=${bundle}" >> "$GITHUB_ENV"
+      - name: Validate every runtime operation against the live GraphQL schema
+        run: uv run python -m unraid_mcp.devtools.live_schema_validation
+      - name: Run blocking live transport and packaged-container smoke
+        # Docker mode builds the image and drives the full HTTP protocol against
+        # the container; stdio covers the other transport. Plain `--mode all`
+        # also probes a pre-started server on localhost:6970, which CI never runs.
+        run: |
+          bash tests/test_live.sh --mode docker
+          bash tests/test_live.sh --mode stdio
 
   audit:
     name: Security Audit
     runs-on: ubuntu-latest
+    # The weekly cron exists only to run the live mcp-integration smoke against
+    # the real Unraid box (and its lint/typecheck/test prerequisites). This job
+    # tests the repo at rest, which nothing changed since the last push — skip it
+    # on schedule. Nothing `needs:` it, so skipping it blocks no other job.
+    if: github.event_name != 'schedule'
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
-      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39  # v8.2.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           version: "0.9.25"
           enable-cache: true
-          cache-dependency-glob: "uv.lock"
-      - name: Install dependencies
-        run: uv sync --locked
-      - name: Dependency audit
-        run: uvx pip-audit
+          cache-dependency-glob: "unraid-py/uv.lock"
+      - name: Export locked application runtime graph
+        run: |
+          uv export --frozen --no-dev --no-emit-project \
+            --format requirements-txt --no-hashes \
+            --output-file audit-requirements.txt
+          for package in fastmcp httpx cryptography; do
+            grep -E "^${package}==" audit-requirements.txt
+          done
+      - name: Audit locked application runtime graph
+        run: uv tool run --from pip-audit==2.10.1 pip-audit --requirement audit-requirements.txt
 
-  gitleaks:
-    name: Secret Scan
+  package-artifact:
+    name: Package Artifact Smoke
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # The weekly cron exists only to run the live mcp-integration smoke against
+    # the real Unraid box (and its lint/typecheck/test prerequisites). This job
+    # tests the repo at rest, which nothing changed since the last push — skip it
+    # on schedule. Nothing `needs:` it, so skipping it blocks no other job.
+    if: github.event_name != 'schedule'
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
-      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e  # v3.0.0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.9.25"
+          enable-cache: true
+          cache-dependency-glob: "unraid-py/uv.lock"
+      - name: Build clean source artifacts
+        run: uv build --no-sources
+      - name: Validate package metadata and contents
+        run: |
+          uv tool run --from twine==7.0.0 twine check dist/*
+          unzip -l dist/*.whl | tee wheel-contents.txt
+          grep -q 'unraid_mcp/server.py' wheel-contents.txt
+          grep -q 'licenses/LICENSE' wheel-contents.txt
+      - name: Install wheel in a clean environment
+        run: |
+          uv venv --python 3.12 .artifact-venv
+          uv pip install --python .artifact-venv/bin/python dist/*.whl
+          .artifact-venv/bin/python -c 'import importlib.metadata; assert importlib.metadata.version("unraid-mcp")'
+      - name: Smoke installed wheel over stdio
+        run: bash scripts/smoke-stdio.sh .artifact-venv/bin/unraid-mcp-server
